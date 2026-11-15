@@ -141,3 +141,154 @@ class NotificationAPITests(APITestCase):
         # Regular user should not get it, only admins
         self.assertEqual(Notification.objects.filter(user=self.user, title="System Maintenance").count(), 0)
         self.assertEqual(Notification.objects.filter(user=self.admin, title="System Maintenance").count(), 1)
+
+    def test_device_registration_and_unregistration(self):
+        from notifications.models import DeviceToken
+        self.client.force_authenticate(user=self.user)
+
+        # Register Expo device token
+        expo_token = "ExponentPushToken[xxxxxxxxxxxxxxxxxxxxxx]"
+        response = self.client.post(
+            reverse('device-register'),
+            {
+                "registration_id": expo_token,
+                "platform": "android",
+                "device_name": "Pixel 7 Pro",
+                "app_version": "1.0.0",
+            },
+            format='json'
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(response.data['success'])
+        self.assertEqual(response.data['data']['platform'], 'android')
+        self.assertEqual(response.data['data']['token_provider'], 'expo')
+
+        # Verify database record
+        device = DeviceToken.objects.get(registration_id=expo_token)
+        self.assertEqual(device.user, self.user)
+        self.assertTrue(device.is_active)
+        self.assertEqual(device.device_name, "Pixel 7 Pro")
+
+        # Unregister device
+        unreg_res = self.client.post(
+            reverse('device-unregister'),
+            {"registration_id": expo_token},
+            format='json'
+        )
+        self.assertEqual(unreg_res.status_code, status.HTTP_200_OK)
+        device.refresh_from_db()
+        self.assertFalse(device.is_active)
+
+    def test_device_reassignment_on_user_switch(self):
+        from notifications.models import DeviceToken
+        expo_token = "ExponentPushToken[device-switch-token-12345]"
+
+        # User 1 registers device
+        self.client.force_authenticate(user=self.user)
+        self.client.post(
+            reverse('device-register'),
+            {"registration_id": expo_token, "platform": "android"},
+            format='json'
+        )
+        device = DeviceToken.objects.get(registration_id=expo_token)
+        self.assertEqual(device.user, self.user)
+
+        # User 2 logs in on the same phone and registers the same token
+        self.client.force_authenticate(user=self.admin)
+        res2 = self.client.post(
+            reverse('device-register'),
+            {"registration_id": expo_token, "platform": "android"},
+            format='json'
+        )
+        self.assertEqual(res2.status_code, status.HTTP_200_OK)
+        device.refresh_from_db()
+        # Should now be assigned to admin, active, and only 1 record exists
+        self.assertEqual(device.user, self.admin)
+        self.assertTrue(device.is_active)
+        self.assertEqual(DeviceToken.objects.filter(registration_id=expo_token).count(), 1)
+
+    def test_expo_push_send_and_receipt_processing(self):
+        from unittest.mock import patch
+        from notifications.models import DeviceToken, ExpoPushTicket
+        from notifications.push_service import send_push_notification, process_expo_push_receipts
+
+        token_str = "ExponentPushToken[mock-ticket-test-token]"
+        dev = DeviceToken.objects.create(
+            user=self.user,
+            registration_id=token_str,
+            platform="android",
+            token_provider="expo",
+            is_active=True,
+        )
+
+        # Mock Expo Push API response
+        mock_send_response = {
+            "data": [
+                {"status": "ok", "id": "11111111-2222-3333-4444-555555555555"}
+            ]
+        }
+        with patch('requests.post') as mock_post:
+            mock_post.return_value.status_code = 200
+            mock_post.return_value.json.return_value = mock_send_response
+
+            res = send_push_notification(self.notif1)
+            self.assertEqual(res['sent_count'], 1)
+            self.assertEqual(res['tickets_created'], 1)
+
+            # Verify ticket created
+            ticket = ExpoPushTicket.objects.get(ticket_id="11111111-2222-3333-4444-555555555555")
+            self.assertEqual(ticket.device_token, dev)
+            self.assertFalse(ticket.is_processed)
+
+        # Mock Expo Receipt API response
+        mock_receipt_response = {
+            "data": {
+                "11111111-2222-3333-4444-555555555555": {
+                    "status": "ok"
+                }
+            }
+        }
+        with patch('requests.post') as mock_post:
+            mock_post.return_value.status_code = 200
+            mock_post.return_value.json.return_value = mock_receipt_response
+
+            summary = process_expo_push_receipts(batch_size=10)
+            self.assertEqual(summary['processed'], 1)
+            self.assertEqual(summary['delivered'], 1)
+            ticket.refresh_from_db()
+            self.assertTrue(ticket.is_processed)
+            self.assertEqual(ticket.status, 'delivered')
+
+    def test_device_not_registered_deactivates_token(self):
+        from unittest.mock import patch
+        from notifications.models import DeviceToken, ExpoPushTicket
+        from notifications.push_service import send_push_notification, process_expo_push_receipts
+
+        token_str = "ExponentPushToken[unregistered-device-token]"
+        dev = DeviceToken.objects.create(
+            user=self.user,
+            registration_id=token_str,
+            platform="android",
+            token_provider="expo",
+            is_active=True,
+        )
+
+        # Mock Expo error in send
+        mock_send_err = {
+            "data": [
+                {
+                    "status": "error",
+                    "message": '"ExponentPushToken[...]" is not registered',
+                    "details": {"error": "DeviceNotRegistered"}
+                }
+            ]
+        }
+        with patch('requests.post') as mock_post:
+            mock_post.return_value.status_code = 200
+            mock_post.return_value.json.return_value = mock_send_err
+
+            res = send_push_notification(self.notif2)
+            self.assertEqual(res['deactivated_tokens'], 1)
+            dev.refresh_from_db()
+            self.assertFalse(dev.is_active)
+

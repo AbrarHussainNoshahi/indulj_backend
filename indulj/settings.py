@@ -181,7 +181,16 @@ CORS_ALLOWED_ORIGINS = [
     "https://localhost",
     "https://indulj.app",
     "https://indulj-v1.vercel.app",
+    "http://localhost:8081",
+    "exp://10.204.201.113:8081",
+    "http://10.204.201.113:8081",
+    "exp://10.215.47.113:8081",
+    "exp://10.218.224.113:8081",
+    "http://10.218.224.113:8081",
 ]
+
+if DEBUG:
+    CORS_ALLOW_ALL_ORIGINS = True
 
 CORS_ALLOW_CREDENTIALS = True
 
@@ -211,6 +220,10 @@ CSRF_TRUSTED_ORIGINS = [
     "https://localhost",
     "https://indulj.app",
     "https://indulj-v1.vercel.app",
+    "http://localhost:8081",
+    "exp://10.204.201.113:8081",
+    "exp://10.215.47.113:8081",
+    "http://10.204.201.113:8081",
 ]
 
 # HTTPS / proxy settings for Railway

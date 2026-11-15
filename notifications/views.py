@@ -141,13 +141,22 @@ class DeleteNotificationView(APIView):
 class RegisterDeviceView(APIView):
     """
     POST /api/notifications/devices/register/
-    Payload: { "registration_id": "<FCM/APNs token>", "platform": "android" | "ios" }
+    Payload: {
+        "registration_id": "<ExpoPushToken[...] | FCM/APNs token>",
+        "platform": "android" | "ios" | "web",
+        "token_provider": "expo" | "fcm" | "apns" (optional, auto-detected if omitted),
+        "device_name": "<optional string>",
+        "app_version": "<optional string>"
+    }
     """
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
         registration_id = request.data.get('registration_id', '').strip()
         platform = request.data.get('platform', 'android').strip().lower()
+        token_provider = request.data.get('token_provider', '').strip().lower()
+        device_name = request.data.get('device_name', '').strip()[:150]
+        app_version = request.data.get('app_version', '').strip()[:50]
 
         if not registration_id:
             return Response({
@@ -158,12 +167,22 @@ class RegisterDeviceView(APIView):
         if platform not in ['android', 'ios', 'web']:
             platform = 'android'
 
-        # Associate this token with current user, reactivating if needed
+        # Auto-detect token provider if not explicitly provided
+        if not token_provider or token_provider not in ['expo', 'fcm', 'apns']:
+            if registration_id.startswith('ExponentPushToken[') or registration_id.startswith('ExpoPushToken['):
+                token_provider = 'expo'
+            else:
+                token_provider = 'expo'
+
+        # Update or create device token for current user, re-assigning if previous user was on this physical device
         device, created = DeviceToken.objects.update_or_create(
             registration_id=registration_id,
             defaults={
                 'user': request.user,
                 'platform': platform,
+                'token_provider': token_provider,
+                'device_name': device_name,
+                'app_version': app_version,
                 'is_active': True,
             }
         )
@@ -179,7 +198,7 @@ class RegisterDeviceView(APIView):
 class UnregisterDeviceView(APIView):
     """
     POST /api/notifications/devices/unregister/
-    Payload: { "registration_id": "<FCM/APNs token>" }
+    Payload: { "registration_id": "<ExpoPushToken[...] | FCM/APNs token>" }
     """
     permission_classes = [IsAuthenticated]
 

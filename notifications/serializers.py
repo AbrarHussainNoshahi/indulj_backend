@@ -4,7 +4,17 @@ from .models import Notification, DeviceToken
 class DeviceTokenSerializer(serializers.ModelSerializer):
     class Meta:
         model = DeviceToken
-        fields = ['id', 'registration_id', 'platform', 'is_active', 'created_at', 'updated_at']
+        fields = [
+            'id',
+            'registration_id',
+            'platform',
+            'token_provider',
+            'device_name',
+            'app_version',
+            'is_active',
+            'created_at',
+            'updated_at',
+        ]
         read_only_fields = ['id', 'is_active', 'created_at', 'updated_at']
 
 class NotificationSerializer(serializers.ModelSerializer):

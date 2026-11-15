@@ -19,6 +19,7 @@ ALLOWED_HOSTS = [
     "indulj-v1.vercel.app",
     "localhost",
     "127.0.0.1",
+    "localhost:8081"
 ]
 
 RAILWAY_PUBLIC_DOMAIN = os.getenv("RAILWAY_PUBLIC_DOMAIN")
@@ -45,7 +46,11 @@ DATABASES = {
 
 CORS_ALLOWED_ORIGINS = [
     "https://indulj.app",
-    "https://indulj-v1.vercel.app",
+    "https://indulj-v1.vercel.app"
+    "http://localhost:8081/",
+     "exp://10.204.201.113:8081",
+    "exp://10.215.47.113:8081",
+    "http://10.204.201.113:8081",
 ]
 
 CORS_ALLOW_CREDENTIALS = True
@@ -55,6 +60,10 @@ CSRF_TRUSTED_ORIGINS = [
     "https://indulj-v1.vercel.app",
     "https://*.railway.app",
     "https://*.up.railway.app",
+    "http://localhost:8081/",
+     "exp://10.204.201.113:8081",
+    "exp://10.215.47.113:8081",
+    "http://10.204.201.113:8081",
 ]
 
 

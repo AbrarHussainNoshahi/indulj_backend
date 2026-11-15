@@ -329,6 +329,8 @@ class PlanHappyHourView(APIView):
             import logging
             logging.getLogger(__name__).error(f"Failed to send happy hour email: {he_err}")
 
+        also_add_deals = bool(data.get("also_add_to_deals"))
+
         return Response(
             {
                 "success": True,
