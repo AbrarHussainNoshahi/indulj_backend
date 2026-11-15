@@ -1,3 +1,4 @@
+import logging
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
@@ -6,6 +7,8 @@ from django.utils import timezone
 from .models import Notification, DeviceToken
 from .serializers import NotificationSerializer, DeviceTokenSerializer
 from .utils import check_and_expire_happy_hours
+
+logger = logging.getLogger(__name__)
 
 class NotificationListView(APIView):
     permission_classes = [IsAuthenticated]
@@ -187,11 +190,19 @@ class RegisterDeviceView(APIView):
             }
         )
 
+        logger.info(
+            f"[PushDeviceRegister] User {request.user.email} (ID: {request.user.id}) "
+            f"registered device {device.id}: platform={platform}, provider={token_provider}, "
+            f"token={registration_id[:16]}..., created={created}"
+        )
+
         serializer = DeviceTokenSerializer(device)
         return Response({
             "success": True,
             "message": "Device registered successfully.",
-            "data": serializer.data
+            "data": serializer.data,
+            "user_id": request.user.id,
+            "user_email": request.user.email,
         }, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
 
 
@@ -214,6 +225,11 @@ class UnregisterDeviceView(APIView):
             user=request.user,
             registration_id=registration_id
         ).update(is_active=False)
+
+        logger.info(
+            f"[PushDeviceUnregister] User {request.user.email} (ID: {request.user.id}) "
+            f"unregistered device (updated_count={updated_count})"
+        )
 
         return Response({
             "success": True,
