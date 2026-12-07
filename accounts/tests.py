@@ -298,3 +298,223 @@ class RegistrationEmailTests(APITestCase):
         self.assertIn("SL-1234", sub_admin_html)
         self.assertIn("https://indulj.app/login", sub_admin_html)
 
+
+class AppleAuthTests(APITestCase):
+    def test_missing_identity_token_returns_400(self):
+        response = self.client.post("/api/auth/apple/", {})
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(response.data["success"])
+        self.assertIn("Identity token required", response.data["message"])
+
+    def test_invalid_apple_token_returns_400(self):
+        response = self.client.post("/api/auth/apple/", {
+            "identity_token": "invalid.jwt.token",
+        })
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(response.data["success"])
+        self.assertIn("Invalid Apple", response.data["message"])
+
+    def test_valid_apple_token_creates_new_user(self):
+        from unittest.mock import patch
+        with patch("jwt.PyJWKClient.get_signing_key_from_jwt") as mock_key, \
+             patch("jwt.decode") as mock_decode:
+            mock_key.return_value.key = "fake_key"
+            mock_decode.return_value = {
+                "sub": "000123.apple.sub.user",
+                "email": "apple.user@example.com",
+                "email_verified": True,
+                "iss": "https://appleid.apple.com",
+                "aud": "app.indulj.com",
+            }
+
+            response = self.client.post("/api/auth/apple/", {
+                "identity_token": "valid.mock.token",
+                "full_name": "Apple Tester",
+            })
+
+            self.assertEqual(response.status_code, status.HTTP_200_OK)
+            self.assertTrue(response.data["success"])
+            self.assertIn("tokens", response.data)
+            self.assertIn("access", response.data)
+            self.assertIn("refresh", response.data)
+
+            # Verify user was created in database
+            user = User.objects.get(email="apple.user@example.com")
+            self.assertEqual(user.full_name, "Apple Tester")
+            self.assertTrue(user.is_email_verified)
+            self.assertTrue(user.apple_linked)
+            self.assertEqual(user.social_links.get("apple_sub"), "000123.apple.sub.user")
+
+    def test_valid_apple_token_existing_user_login(self):
+        from unittest.mock import patch
+        existing_user = User.objects.create_user(
+            email="existing.apple@example.com",
+            password="Password123!",
+            full_name="Existing User",
+            is_email_verified=True,
+        )
+        with patch("jwt.PyJWKClient.get_signing_key_from_jwt") as mock_key, \
+             patch("jwt.decode") as mock_decode:
+            mock_key.return_value.key = "fake_key"
+            mock_decode.return_value = {
+                "sub": "000456.apple.sub.existing",
+                "email": "existing.apple@example.com",
+                "email_verified": True,
+                "iss": "https://appleid.apple.com",
+                "aud": "app.indulj.com.dev",
+            }
+
+            response = self.client.post("/api/auth/apple/", {
+                "identity_token": "valid.mock.token",
+            })
+
+            self.assertEqual(response.status_code, status.HTTP_200_OK)
+            self.assertTrue(response.data["success"])
+            existing_user.refresh_from_db()
+            self.assertTrue(existing_user.apple_linked)
+            self.assertEqual(existing_user.social_links.get("apple_sub"), "000456.apple.sub.existing")
+
+    def test_mobile_app_restricts_non_customer_role(self):
+        from unittest.mock import patch
+        User.objects.create_user(
+            email="rest.owner@example.com",
+            password="Password123!",
+            full_name="Rest Owner",
+            role="restaurant",
+            is_email_verified=True,
+        )
+        with patch("jwt.PyJWKClient.get_signing_key_from_jwt") as mock_key, \
+             patch("jwt.decode") as mock_decode:
+            mock_key.return_value.key = "fake_key"
+            mock_decode.return_value = {
+                "sub": "000789.apple.sub.restaurant",
+                "email": "rest.owner@example.com",
+                "email_verified": True,
+                "iss": "https://appleid.apple.com",
+                "aud": "app.indulj.com",
+            }
+
+            response = self.client.post("/api/auth/apple/", {
+                "identity_token": "valid.mock.token",
+            }, HTTP_X_CLIENT_TYPE="app")
+
+            self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+            self.assertFalse(response.data["success"])
+            self.assertIn("Access restricted", response.data["message"])
+
+    def test_client_supplied_email_cannot_hijack_existing_user(self):
+        from unittest.mock import patch
+        victim = User.objects.create_user(
+            email="victim@example.com",
+            password="Password123!",
+            full_name="Victim User",
+            is_email_verified=True,
+        )
+        with patch("jwt.PyJWKClient.get_signing_key_from_jwt") as mock_key, \
+             patch("jwt.decode") as mock_decode:
+            mock_key.return_value.key = "fake_key"
+            # JWT has no email claim; attacker sends victim's email in request body
+            mock_decode.return_value = {
+                "sub": "000999.attacker.sub",
+                "iss": "https://appleid.apple.com",
+                "aud": "app.indulj.com",
+            }
+
+            response = self.client.post("/api/auth/apple/", {
+                "identity_token": "valid.mock.token",
+                "email": "victim@example.com",
+            })
+
+            self.assertEqual(response.status_code, status.HTTP_200_OK)
+            self.assertNotEqual(response.data["user"]["id"], victim.id)
+            victim.refresh_from_db()
+            self.assertFalse(victim.apple_linked)
+
+    def test_unverified_existing_account_cannot_silently_link(self):
+        from unittest.mock import patch
+        unverified = User.objects.create_user(
+            email="unverified@example.com",
+            password="Password123!",
+            full_name="Unverified User",
+            is_email_verified=False,
+        )
+        with patch("jwt.PyJWKClient.get_signing_key_from_jwt") as mock_key, \
+             patch("jwt.decode") as mock_decode:
+            mock_key.return_value.key = "fake_key"
+            mock_decode.return_value = {
+                "sub": "000888.apple.sub",
+                "email": "unverified@example.com",
+                "email_verified": True,
+                "iss": "https://appleid.apple.com",
+                "aud": "app.indulj.com",
+            }
+
+            response = self.client.post("/api/auth/apple/", {
+                "identity_token": "valid.mock.token",
+            })
+
+            self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+            self.assertFalse(response.data["success"])
+            unverified.refresh_from_db()
+            self.assertFalse(unverified.apple_linked)
+
+    def test_repeat_apple_login_without_email_or_name_uses_sub(self):
+        from unittest.mock import patch
+        apple_user = User.objects.create_user(
+            email="relay123@privaterelay.appleid.com",
+            password="Password123!",
+            full_name="Relay User",
+            is_email_verified=True,
+            apple_linked=True,
+            social_links={"apple_sub": "000555.repeat.sub"},
+        )
+        with patch("jwt.PyJWKClient.get_signing_key_from_jwt") as mock_key, \
+             patch("jwt.decode") as mock_decode:
+            mock_key.return_value.key = "fake_key"
+            mock_decode.return_value = {
+                "sub": "000555.repeat.sub",
+                "iss": "https://appleid.apple.com",
+                "aud": "app.indulj.com.dev",
+            }
+
+            response = self.client.post("/api/auth/apple/", {
+                "identity_token": "valid.mock.token",
+            })
+
+            self.assertEqual(response.status_code, status.HTTP_200_OK)
+            self.assertEqual(response.data["user"]["id"], apple_user.id)
+            self.assertEqual(User.objects.filter(social_links__apple_sub="000555.repeat.sub").count(), 1)
+
+    def test_nonce_validation_rejects_mismatch_and_accepts_sha256(self):
+        import hashlib
+        from unittest.mock import patch
+        raw_nonce = "secure-random-nonce-123"
+        hashed_nonce = hashlib.sha256(raw_nonce.encode("utf-8")).hexdigest()
+
+        with patch("jwt.PyJWKClient.get_signing_key_from_jwt") as mock_key, \
+             patch("jwt.decode") as mock_decode:
+            mock_key.return_value.key = "fake_key"
+            mock_decode.return_value = {
+                "sub": "000666.nonce.sub",
+                "email": "nonce.user@privaterelay.appleid.com",
+                "email_verified": True,
+                "nonce": hashed_nonce,
+                "iss": "https://appleid.apple.com",
+                "aud": "app.indulj.com.dev",
+            }
+
+            bad_resp = self.client.post("/api/auth/apple/", {
+                "identity_token": "valid.mock.token",
+                "nonce": "wrong-nonce",
+            })
+            self.assertEqual(bad_resp.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertIn("Invalid Apple nonce", bad_resp.data["message"])
+
+            ok_resp = self.client.post("/api/auth/apple/", {
+                "identity_token": "valid.mock.token",
+                "nonce": raw_nonce,
+            })
+            self.assertEqual(ok_resp.status_code, status.HTTP_200_OK)
+            self.assertTrue(ok_resp.data["success"])
+
+

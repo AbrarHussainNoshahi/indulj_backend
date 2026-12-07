@@ -7,6 +7,7 @@ from .views import (
     LoginView,
     LogoutView,
     GoogleAuthView,
+    AppleAuthView,
     CookieTokenRefreshView,
     ProfileView,
     ChangePasswordView,
@@ -48,6 +49,7 @@ urlpatterns = [
     path("login/", LoginView.as_view()),
     path("logout/", LogoutView.as_view()),
     path("google/", GoogleAuthView.as_view()),
+    path("apple/", AppleAuthView.as_view(), name="apple-login"),
     path("token/refresh/", CookieTokenRefreshView.as_view()),
 
     # Profile

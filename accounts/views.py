@@ -1,3 +1,7 @@
+import hashlib
+import hmac
+import logging
+import jwt
 import requests as http_requests
 from django.contrib.auth import authenticate
 from django.conf import settings
@@ -24,6 +28,8 @@ from .utils import (
     send_otp_email, set_auth_cookies, get_tokens_for_user_with_session,
 )
 from .session_utils import create_session
+
+logger = logging.getLogger(__name__)
 
 
 def make_user_data(user, request=None):
@@ -267,13 +273,22 @@ class GoogleAuthView(APIView):
             headers={"Authorization": f"Bearer {access_token}"},
         )
 
-        if google_response.status_code != 200:
-            return Response({
-                "success": False,
-                "message": "Invalid Google token",
-            }, status=400)
+        info = None
+        if google_response.status_code == 200:
+            info = google_response.json()
+        else:
+            # Fallback: check if the token is a Google ID token (JWT)
+            id_token_resp = http_requests.get(
+                f"https://oauth2.googleapis.com/tokeninfo?id_token={access_token}"
+            )
+            if id_token_resp.status_code == 200:
+                info = id_token_resp.json()
+            else:
+                return Response({
+                    "success": False,
+                    "message": "Invalid Google token",
+                }, status=400)
 
-        info = google_response.json()
         email = info.get("email")
         full_name = info.get("name", "")
 
@@ -333,6 +348,186 @@ class GoogleAuthView(APIView):
         set_auth_cookies(response, tokens["access"], tokens["refresh"])
 
         return response
+
+
+# ─── APPLE LOGIN ─────────────────────────────────────────────
+class AppleAuthView(APIView):
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        identity_token = request.data.get("identity_token") or request.data.get("token")
+
+        if not identity_token:
+            return Response(
+                {"success": False, "message": "Identity token required"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        client_type = request.headers.get("X-Client-Type") or request.data.get("client_type")
+
+        # 1. Verify Apple Identity Token against Apple's official JWKS
+        claims = None
+        try:
+            jwks_client = jwt.PyJWKClient("https://appleid.apple.com/auth/keys")
+            signing_key = jwks_client.get_signing_key_from_jwt(identity_token)
+            allowed_audiences = ["app.indulj.com", "app.indulj.com.dev"]
+
+            claims = jwt.decode(
+                identity_token,
+                signing_key.key,
+                algorithms=["RS256"],
+                audience=allowed_audiences,
+                issuer="https://appleid.apple.com",
+                options={"verify_exp": True},
+            )
+        except jwt.ExpiredSignatureError:
+            return Response(
+                {"success": False, "message": "Apple token has expired"},
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+        except jwt.InvalidAudienceError:
+            return Response(
+                {"success": False, "message": "Invalid Apple token audience"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        except Exception as e:
+            logger.warning(f"[AppleAuthView] Token verification failed: {e}")
+            return Response(
+                {"success": False, "message": "Invalid Apple identity token"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        apple_sub = claims.get("sub")
+        if not apple_sub:
+            return Response(
+                {"success": False, "message": "Missing Apple user identifier (sub)"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # 2. Optional nonce verification (replay protection when nonce is present)
+        claim_nonce = claims.get("nonce")
+        raw_nonce = request.data.get("nonce")
+        if claim_nonce is not None:
+            if not raw_nonce or not isinstance(raw_nonce, str):
+                return Response(
+                    {"success": False, "message": "Missing Apple nonce"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            hashed_nonce = hashlib.sha256(raw_nonce.encode("utf-8")).hexdigest()
+            if not (
+                hmac.compare_digest(str(claim_nonce), raw_nonce)
+                or hmac.compare_digest(str(claim_nonce), hashed_nonce)
+            ):
+                return Response(
+                    {"success": False, "message": "Invalid Apple nonce"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        # 3. Extract verified email ONLY from Apple's signed JWT claims
+        # Never trust client-supplied email, user_id, or authorization_code as identity proof.
+        claim_email = claims.get("email")
+        claim_email_verified = claims.get("email_verified") in (True, "true", "True")
+        verified_email = claim_email if (claim_email and claim_email_verified) else None
+
+        raw_full_name = request.data.get("full_name") or ""
+        full_name = str(raw_full_name).strip()[:150]
+
+        # 4. Find or Create User
+        # Primary lookup: verified stable Apple subject (sub)
+        user = User.objects.filter(social_links__apple_sub=apple_sub).first()
+
+        # Secondary lookup: ONLY if Apple JWT includes a verified email claim
+        if not user and verified_email:
+            existing_by_email = User.objects.filter(email__iexact=verified_email).first()
+            if existing_by_email:
+                # Prevent account takeover: do not silently link unverified accounts
+                if not existing_by_email.is_email_verified:
+                    return Response(
+                        {
+                            "success": False,
+                            "message": "An unverified account with this email already exists. Please verify your email before linking Sign in with Apple.",
+                        },
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
+                existing_sub = (existing_by_email.social_links or {}).get("apple_sub")
+                if existing_sub and existing_sub != apple_sub:
+                    return Response(
+                        {
+                            "success": False,
+                            "message": "This email is already linked to a different Apple account.",
+                        },
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
+                user = existing_by_email
+
+        created = False
+        if not user:
+            # First-time registration with Apple (supports private-relay & repeat logins without email)
+            resolved_email = verified_email if verified_email else f"{apple_sub}@appleid.indulj.com"
+            user = User.objects.create(
+                email=resolved_email,
+                full_name=full_name or "Apple User",
+                role="user",
+                is_email_verified=bool(verified_email),
+                apple_linked=True,
+                social_links={"apple_sub": apple_sub},
+            )
+            created = True
+        else:
+            # Existing user: update Apple link and details if needed
+            update_fields = []
+            if not user.apple_linked:
+                user.apple_linked = True
+                update_fields.append("apple_linked")
+
+            current_social = dict(user.social_links or {})
+            if current_social.get("apple_sub") != apple_sub:
+                current_social["apple_sub"] = apple_sub
+                user.social_links = current_social
+                update_fields.append("social_links")
+
+            if not user.full_name and full_name:
+                user.full_name = full_name
+                update_fields.append("full_name")
+
+            if update_fields:
+                user.save(update_fields=update_fields)
+
+        # 4. Account validations
+        if user.is_suspended:
+            return Response(
+                {"success": False, "message": "Account suspended. Contact support."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        # Role enforcement for mobile app
+        if client_type == "app" and user.role != "user":
+            return Response(
+                {
+                    "success": False,
+                    "message": "Access restricted: Only customer accounts can log in to the Indulj app. Restaurant and Admin accounts must use the web portal.",
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        if created:
+            NotificationPreference.objects.create(user=user)
+
+        # 5. Issue session and JWT tokens
+        session, session_key = create_session(user, request)
+        tokens = get_tokens_for_user_with_session(user, session_key)
+
+        response = Response({
+            **make_user_data(user, request),
+            "message": "Apple login successful",
+            "tokens": tokens,
+            "access": tokens["access"],
+            "refresh": tokens["refresh"],
+        })
+
+        set_auth_cookies(response, tokens["access"], tokens["refresh"])
+        return response
+
 
 # ─── LOGOUT ─────────────────────────────────────────────────
 class LogoutView(APIView):
